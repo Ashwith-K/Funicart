@@ -1,107 +1,50 @@
-import mongoose from "mongoose";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 dotenv.config();
 import Razorpay from "razorpay";
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
-const MONGO_URL = process.env.MONGO_URL || "mongodb://localhost:27017/Furniture";
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PRODUCTS_FILE = path.join(__dirname, "allproducts.json");
 
 app.use(express.json());
 app.use(cors({
   origin: [
-    "http://localhost:3000",
-    "http://192.168.0.122:3000"
+    "http://localhost:3000"
   ],
   credentials: true
 }));
 app.use(express.urlencoded({ extended: true }));
 
-mongoose
-  .connect(MONGO_URL)
-  .then(() => {
-    console.log("MongoDB connected");
-  })
-  .catch((err) => {
-    console.log("MongoDB connection failed:", err.message);
-  });
+const hasRazorpayKeys = Boolean(process.env.KEY_ID && process.env.KEY_SECRET);
+const razorpay = hasRazorpayKeys
+  ? new Razorpay({
+      key_id: process.env.KEY_ID,
+      key_secret: process.env.KEY_SECRET,
+    })
+  : null;
 
-const razorpay = new Razorpay({
-  key_id: process.env.KEY_ID,
-  key_secret: process.env.KEY_SECRET,
-});
+const users = [];
+const contacts = [];
+const orders = [];
 
-const productSchema = new mongoose.Schema({
-  _id: String,
-  name: String,
-  category: String,
-  price: Number,
-  rating: Number,
-  images: String,
-  stock: Number,
-  brand: String,
-  material: String,
-  color: String,
-  dimensions: String,
-  weight: String,
-  isFeatured: Boolean,
-  description: String,
-  products: [mongoose.Schema.Types.Mixed],
-});
+function loadProducts() {
+  const fileContent = fs.readFileSync(PRODUCTS_FILE, "utf-8");
+  return JSON.parse(fileContent);
+}
 
-const userSchema = new mongoose.Schema(
-  {
-    name: { type: String, required: true, trim: true },
-    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
-    password: { type: String, required: true },
-  },
-  { timestamps: true }
-);
-
-const contactSchema = new mongoose.Schema(
-  {
-    firstName: String,
-    lastName: String,
-    email: String,
-    subject: String,
-    message: String,
-  },
-  { timestamps: true }
-);
-
-const orderSchema = new mongoose.Schema(
-  {
-    customer: {
-      name: { type: String, required: true },
-      email: { type: String, required: true },
-      phone: { type: String, required: true },
-      address: { type: String, required: true },
-    },
-    items: [
-      {
-        productId: String,
-        name: String,
-        price: Number,
-        quantity: Number,
-        image: String,
-      },
-    ],
-    total: { type: Number, required: true },
-    status: { type: String, default: "Placed" },
-  },
-  { timestamps: true }
-);
-
-const productData = mongoose.model("allProducts", productSchema);
-const User = mongoose.model("users", userSchema);
-const ContactMessage = mongoose.model("contactMessages", contactSchema);
-const Order = mongoose.model("orders", orderSchema);
-
-function isDbConnected() {
-  return mongoose.connection.readyState === 1;
+function createLocalId(prefix = "id") {
+  if (crypto.randomUUID) {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.floor(Math.random() * 100000)}`;
 }
 
 function getProductImage(product) {
@@ -161,12 +104,7 @@ app.get("/", async (req, res) => {
 
 app.get("/api/products", async (req, res) => {
   try {
-    if (!isDbConnected()) {
-      res.status(503).send({ message: "Database is not connected" });
-      return;
-    }
-
-    const allProducts = await productData.find().lean();
+    const allProducts = loadProducts();
     res.send(normalizeProducts(allProducts));
   } catch (error) {
     res.status(500).send({ message: "Unable to load products", error: error.message });
@@ -175,12 +113,7 @@ app.get("/api/products", async (req, res) => {
 
 app.get("/api/products/:id", async (req, res) => {
   try {
-    if (!isDbConnected()) {
-      res.status(503).send({ message: "Database is not connected" });
-      return;
-    }
-
-    const allProducts = await productData.find().lean();
+    const allProducts = loadProducts();
     const product = normalizeProducts(allProducts).find(
       (item) => item._id === req.params.id
     );
@@ -209,18 +142,12 @@ app.get("/api/orders", async (req, res) => {
   }
 
   try {
-    if (!isDbConnected()) {
-      res.status(503).send({ message: "Database is not connected" });
-      return;
-    }
+    const emailRegex = new RegExp(`^${escapeRegex(email)}$`, "i");
+    const matchedOrders = orders
+      .filter((order) => emailRegex.test(order.customer.email))
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
-    const orders = await Order.find({
-      "customer.email": new RegExp(`^${escapeRegex(email)}$`, "i"),
-    })
-      .sort({ createdAt: -1 })
-      .lean();
-
-    res.send(orders);
+    res.send(matchedOrders);
   } catch (error) {
     res.status(500).send({ message: "Unable to load orders", error: error.message });
   }
@@ -242,11 +169,6 @@ app.post("/api/orders", async (req, res) => {
   }
 
   try {
-    if (!isDbConnected()) {
-      res.status(503).send({ message: "Database is not connected" });
-      return;
-    }
-
     const cleanedItems = items.map((item) => ({
       productId: item._id || item.productId,
       name: item.name,
@@ -264,12 +186,23 @@ app.post("/api/orders", async (req, res) => {
       email: customer.email.toLowerCase().trim(),
     };
 
-    const order = await Order.create({ customer: orderCustomer, items: cleanedItems, total, status: "pending" });
+    const order = {
+      _id: createLocalId("order"),
+      customer: orderCustomer,
+      items: cleanedItems,
+      total,
+      status: "Pending",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    orders.push(order);
+
     res.status(201).send({
       message: "Order Created, Proceed to payment",
       orderId: order._id,
       total: order.total,
-      status: "Pending" 
+      status: order.status,
     });
   } catch (error) {
     res.status(500).send({ message: "Unable to place order", error: error.message });
@@ -284,49 +217,32 @@ app.post("/api/payment/create-order", async (req, res) => {
       return res.status(400).send({ message: "Amount is required" });
     }
 
-    const order = await razorpay.orders.create({
-      amount: Math.round(amount * 100), // IMPORTANT
-      currency: "INR",
-      receipt: "rcpt_" + Date.now(),
-    });
-
-    console.log("RAZORPAY ORDER:", order); // 👈 DEBUG
-
-    res.send(order);
-
-  } catch (error) {
-    console.error("RAZORPAY ERROR:", error);
-    res.status(500).send({
-      message: "Failed to create Razorpay order",
-      error: error.message,
-    });
-  }
-});app.post("/api/payment/create-order", async (req, res) => {
-  try {
-    const { amount } = req.body;
-
-    if (!amount) {
-      return res.status(400).send({ message: "Amount is required" });
+    if (!razorpay) {
+      res.send({
+        id: createLocalId("mock_order"),
+        amount: Math.round(Number(amount) * 100),
+        currency: "INR",
+        receipt: `mock_receipt_${Date.now()}`,
+      });
+      return;
     }
 
     const order = await razorpay.orders.create({
-      amount: Math.round(amount * 100), // IMPORTANT
+      amount: Math.round(amount * 100),
       currency: "INR",
-      receipt: "rcpt_" + Date.now(),
+      receipt: `rcpt_${Date.now()}`,
     });
-
-    console.log("RAZORPAY ORDER:", order); // 👈 DEBUG
 
     res.send(order);
 
   } catch (error) {
-    console.error("RAZORPAY ERROR:", error);
     res.status(500).send({
       message: "Failed to create Razorpay order",
       error: error.message,
     });
   }
 });
+
 app.post("/api/payment/verify-payment", async (req, res) => {
   try {
     const {
@@ -336,35 +252,14 @@ app.post("/api/payment/verify-payment", async (req, res) => {
       orderId,
     } = req.body;
 
-    // 🔍 Validate required fields
-    if (
-      !razorpay_order_id ||
-      !razorpay_payment_id ||
-      !razorpay_signature ||
-      !orderId
-    ) {
+    if (!orderId) {
       return res.status(400).json({
         success: false,
-        message: "Missing payment verification data",
+        message: "Order ID is required",
       });
     }
 
-    // 🔐 Generate expected signature
-    const generatedSignature = crypto
-      .createHmac("sha256", process.env.KEY_SECRET)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest("hex");
-
-    // ❌ Signature mismatch
-    if (generatedSignature !== razorpay_signature) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid payment signature",
-      });
-    }
-
-    // 🔍 Find order first
-    const order = await Order.findById(orderId);
+    const order = orders.find((item) => item._id === orderId);
 
     if (!order) {
       return res.status(404).json({
@@ -373,20 +268,38 @@ app.post("/api/payment/verify-payment", async (req, res) => {
       });
     }
 
-    // ⚠️ Prevent duplicate updates
-    if (order.status === "Paid") {
+    if (order.status.toLowerCase() === "paid") {
       return res.json({
         success: true,
         message: "Order already marked as paid",
       });
     }
 
-    // ✅ Update order
-    order.status = "Paid";
-    order.paymentId = razorpay_payment_id;
-    order.razorpayOrderId = razorpay_order_id;
+    if (razorpay && process.env.KEY_SECRET) {
+      if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+        return res.status(400).json({
+          success: false,
+          message: "Missing payment verification data",
+        });
+      }
 
-    await order.save();
+      const generatedSignature = crypto
+        .createHmac("sha256", process.env.KEY_SECRET)
+        .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+        .digest("hex");
+
+      if (generatedSignature !== razorpay_signature) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid payment signature",
+        });
+      }
+    }
+
+    order.status = "Paid";
+    order.paymentId = razorpay_payment_id || createLocalId("payment");
+    order.razorpayOrderId = razorpay_order_id || createLocalId("rzp");
+    order.updatedAt = new Date().toISOString();
 
     return res.json({
       success: true,
@@ -412,21 +325,23 @@ app.post("/api/signup", async (req, res) => {
   }
 
   try {
-    if (!isDbConnected()) {
-      res.status(201).send({
-        message: "Signup received. Connect MongoDB to persist users.",
-        user: { name, email },
-      });
-      return;
-    }
-
-    const existingUser = await User.findOne({ email });
+    const normalizedEmail = email.toLowerCase().trim();
+    const existingUser = users.find((user) => user.email === normalizedEmail);
     if (existingUser) {
       res.status(409).send({ message: "A user with this email already exists" });
       return;
     }
 
-    const user = await User.create({ name, email, password });
+    const user = {
+      _id: createLocalId("user"),
+      name: name.trim(),
+      email: normalizedEmail,
+      password,
+      createdAt: new Date().toISOString(),
+    };
+
+    users.push(user);
+
     res.status(201).send({
       message: "Account created successfully",
       user: { id: user._id, name: user.name, email: user.email },
@@ -445,15 +360,11 @@ app.post("/api/login", async (req, res) => {
   }
 
   try {
-    if (!isDbConnected()) {
-      res.send({
-        message: "Login checked locally. Connect MongoDB for saved accounts.",
-        user: { email },
-      });
-      return;
-    }
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = users.find(
+      (item) => item.email === normalizedEmail && item.password === password
+    );
 
-    const user = await User.findOne({ email, password });
     if (!user) {
       res.status(401).send({ message: "Invalid email or password" });
       return;
@@ -477,9 +388,15 @@ app.post("/api/contact", async (req, res) => {
   }
 
   try {
-    if (isDbConnected()) {
-      await ContactMessage.create({ firstName, lastName, email, subject, message });
-    }
+    contacts.push({
+      _id: createLocalId("msg"),
+      firstName,
+      lastName,
+      email,
+      subject,
+      message,
+      createdAt: new Date().toISOString(),
+    });
 
     res.status(201).send({ message: "Thanks for reaching out. We will contact you soon." });
   } catch (error) {
@@ -488,5 +405,9 @@ app.post("/api/contact", async (req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Loaded ${normalizeProducts(loadProducts()).length} products from allproducts.json`);
+  if (!hasRazorpayKeys) {
+    console.log("Razorpay keys not found. Running in local mock payment mode.");
+  }
   console.log(`Server started at port ${PORT}`);
 });
